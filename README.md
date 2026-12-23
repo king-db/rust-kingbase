@@ -1,0 +1,3 @@
+# Rust-Kingbase
+
+完全使用Rust编程语言开发的KingbaseES的Rust驱动，支持Rust应用连接KingbaseES数据库。
