@@ -1,0 +1,144 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - master
+  push:
+    branches:
+      - master
+
+env:
+  RUSTFLAGS: -Dwarnings
+  RUST_BACKTRACE: 1
+
+jobs:
+  rustfmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  clippy:
+    name: clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          components: clippy
+      - run: echo "version=$(rustc --version)" >> $GITHUB_OUTPUT
+        id: rust-version
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/registry/index
+          key: index-${{ runner.os }}-${{ github.run_number }}
+          restore-keys: |
+            index-${{ runner.os }}-
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/registry/cache
+          key: registry-${{ runner.os }}-${{ steps.rust-version.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo fetch
+      - uses: actions/cache@v4
+        with:
+          path: target
+          key: clippy-target-${{ runner.os }}-${{ steps.rust-version.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo clippy --all --all-targets
+
+  check-wasm32:
+    name: check-wasm32
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - run: echo "version=$(rustc --version)" >> $GITHUB_OUTPUT
+        id: rust-version
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/registry/index
+          key: index-${{ runner.os }}-${{ github.run_number }}
+          restore-keys: |
+            index-${{ runner.os }}-
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/registry/cache
+          key: registry-${{ runner.os }}-${{ steps.rust-version.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo fetch
+      - uses: actions/cache@v4
+        with:
+          path: target
+          key: check-wasm32-target-${{ runner.os }}-${{ steps.rust-version.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo check --target wasm32-unknown-unknown --manifest-path tokio-kingbase/Cargo.toml --no-default-features --features js
+        env:
+          RUSTFLAGS: --cfg getrandom_backend="wasm_js"
+
+  windows-system-time:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        toolchain: ['1.85.0', stable]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+      - run: cargo test --locked -p kingbase-types --test type_boundaries system_time
+
+  test:
+    name: tests without a database
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - run: echo "version=$(rustc --version)" >> $GITHUB_OUTPUT
+        id: rust-version
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/registry/index
+          key: index-${{ runner.os }}-${{ github.run_number }}
+          restore-keys: |
+            index-${{ runner.os }}-
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/registry/cache
+          key: registry-${{ runner.os }}-${{ steps.rust-version.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo fetch
+      - uses: actions/cache@v4
+        with:
+          path: target
+          key: test-target-${{ runner.os }}-${{ steps.rust-version.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo test --locked --workspace
+      - run: cargo test --locked -p tokio-kingbase --no-default-features
+      - run: cargo test --locked -p tokio-kingbase --all-features
+      - run: cargo test --locked --manifest-path test/Cargo.toml --test kingbase_codec_probe
+      - name: Report database compatibility tests by mode
+        if: ${{ !cancelled() }}
+        env:
+          KINGBASE_PG_URL: ${{ github.event_name == 'push' && secrets.KINGBASE_PG_URL || '' }}
+          KINGBASE_MYSQL_URL: ${{ github.event_name == 'push' && secrets.KINGBASE_MYSQL_URL || '' }}
+          KINGBASE_ORACLE_URL: ${{ github.event_name == 'push' && secrets.KINGBASE_ORACLE_URL || '' }}
+          KINGBASE_SQLSERVER_URL: ${{ github.event_name == 'push' && secrets.KINGBASE_SQLSERVER_URL || '' }}
+        run: |
+          result=0
+          {
+            printf '| Mode | Result |\n| --- | --- |\n'
+            for mode in pg mysql oracle sqlserver; do
+              url_var="KINGBASE_${mode^^}_URL"
+              if [[ -z "${!url_var}" ]]; then
+                printf '| %s | Skipped (%s unavailable for this run) |\n' "$mode" "$url_var"
+              elif cargo test --locked -p tokio-kingbase --features with-chrono-0_4,with-serde_json-1,with-rust_decimal-1,with-bigdecimal-0_4 --test placeholder_compat "${mode}_live_" -- --ignored >&2; then
+                printf '| %s | Passed |\n' "$mode"
+              else
+                printf '| %s | Failed (see test output) |\n' "$mode"
+                result=1
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$result"
