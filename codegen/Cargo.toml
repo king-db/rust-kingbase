@@ -1,0 +1,14 @@
+[package]
+name = "codegen"
+version.workspace = true
+publish = false
+repository.workspace = true
+description = "Maintainer tool for generating Kingbase protocol metadata"
+edition = "2024"
+rust-version = "1.85"
+
+[dependencies]
+phf_codegen = "0.13"
+regex = "1.0"
+marksman_escape = "0.1.2"
+linked-hash-map = "0.5"

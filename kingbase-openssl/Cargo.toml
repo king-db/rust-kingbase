@@ -1,0 +1,24 @@
+[package]
+name = "kingbase-openssl"
+version.workspace = true
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "TLS support for tokio-kingbase via openssl"
+repository.workspace = true
+readme = "../README.md"
+rust-version = "1.85"
+
+[features]
+default = ["runtime"]
+runtime = ["tokio-kingbase/runtime"]
+
+[dependencies]
+openssl = "0.10"
+tokio = "1.0"
+tokio-openssl = "0.6"
+tokio-kingbase = { workspace = true }
+
+[dev-dependencies]
+futures-util = { version = "0.3", default-features = false }
+tokio = { version = "1.0", features = ["macros", "net", "rt"] }
+kingbase = { workspace = true }
