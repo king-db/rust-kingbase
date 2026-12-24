@@ -14,7 +14,7 @@ Rust-Kingbase 是面向 KingbaseES（人大金仓数据库）的 Rust 驱动，�
 
 ## 从源码编译
 
-各组件的 `Cargo.toml` 声明最低 Rust 版本为 `1.85`。建议使用稳定版 Rust 和 Cargo，并安装目标平台的 C 编译工具链。编译全工作区、使用 `kingbase-openssl` 或开启 `with-kingbase-cert` 时，需要 OpenSSL 开发库。Debian / Ubuntu 上可安装 `build-essential`、`pkg-config` 和 `libssl-dev`。在 Linux 上使用 `kingbase-native-tls` 时，也需要 OpenSSL 开发库。
+各组件的 `Cargo.toml` 声明最低 Rust 版本为 `1.85`。编译需要 Rust、Cargo 和目标平台可用的链接器。Debian / Ubuntu 上可安装 `build-essential`。
 
 ```sh
 git clone https://github.com/king-db/rust-kingbase.git
@@ -23,11 +23,14 @@ cd rust-kingbase
 
 按需执行以下构建命令。`--locked` 使用仓库已有的 `Cargo.lock`。
 
-| 构建目标 | 命令 |
-| --- | --- |
-| 同步驱动 | `cargo build --release --locked -p kingbase` |
-| 异步驱动 | `cargo build --release --locked -p tokio-kingbase` |
-| 全工作区 | `cargo build --release --locked --workspace` |
+| 构建目标 | 命令 | 额外依赖 |
+| --- | --- | --- |
+| 同步驱动，使用普通登录 | `cargo build --release --locked -p kingbase` | 默认构建无需 OpenSSL |
+| 异步驱动，使用普通登录 | `cargo build --release --locked -p tokio-kingbase` | 默认构建无需 OpenSSL，保留 Tokio 网络运行时 |
+| 全工作区，包含 TLS 组件 | `cargo build --release --locked --workspace` | 需要 OpenSSL 开发库。Debian / Ubuntu 可安装 `pkg-config` 和 `libssl-dev` |
+| 同步驱动，使用 `kcert` 或 `kcert_scram` | `cargo build --release --locked -p kingbase --features with-kingbase-cert` | 需要 OpenSSL 开发库。异步应用将包名改为 `tokio-kingbase` |
+
+机器没有 OpenSSL 时，可选单独构建默认的同步或异步驱动。应用依赖中只加入所选驱动，使用下面的普通连接示例。数据库必须允许该连接方式。服务端要求 TLS 时，需要添加连接器并配置可信 CA。`kingbase-openssl` 依赖 OpenSSL，`kingbase-native-tls` 在 Linux 上也依赖 OpenSSL。
 
 ## 接入与部署
 
@@ -44,10 +47,109 @@ kingbase = { git = "https://github.com/king-db/rust-kingbase.git" }
 
 ## 连接与使用
 
-- 同步应用通过 `kingbase::Client::connect` 或 `kingbase::Config::connect` 连接。异步应用通过 `tokio_kingbase::connect` 或 `tokio_kingbase::Config::connect` 获得 `Client` 和 `Connection`，并在 Tokio 任务中持续驱动 `Connection`。
-- 连接配置支持 `host=… port=… user=… dbname=…` 键值对和 `kingbase://` URL。按实际 KingbaseES 实例显式填写 `port`，驱动省略端口时使用 `54321`。通过应用的配置或密钥管理机制提供密码。
-- 服务端要求 TLS 时，设置 `sslmode=require`，使用 `kingbase-native-tls` 或 `kingbase-openssl` 提供的连接器，并配置用于校验服务端证书的信任链。仅在环境允许明文连接时使用 `NoTls`。
-- 服务端使用 `kcert` 或 `kcert_scram` 时，在驱动依赖中加入 `features = ["with-kingbase-cert"]`。用 `kingbase_client_cert` 和 `kingbase_client_key` 指定客户端证书和私钥，也可通过 `kingbase_client_key` 指定含证书和私钥的 PKCS#12 文件。受密码保护的私钥或 PKCS#12 文件通过 `kingbase_client_key_password` 解锁。`kcert_scram` 还需要数据库用户的 `password`。这些参数用于数据库认证，TLS 由连接器单独配置。
+### 连接字符串
+
+以下同步和异步示例通过 `KINGBASE_URL` 读取配置。将示例里的账号、密码、主机和库名换成实际值。驱动省略端口时使用 `54321`，实例端口不同时请显式填写。生产凭据由应用的部署环境或密钥管理系统提供。
+
+```sh
+export KINGBASE_URL='kingbase://user:pwd@host:54321/dbname?sslmode=disable'
+```
+
+也可以用键值对形式，例如 `host=host port=54321 user=user password=pwd dbname=dbname sslmode=disable`。URL 中的密码如果含有 `@`、`:`、`/` 等保留字符，需要做百分号编码，例如 `@` 写成 `%40`。`sslmode=disable` 和 `NoTls` 只适用于明确允许明文连接的环境。
+
+### 同步执行一条参数化查询
+
+使用上面 `Cargo.toml` 中的 `kingbase` 依赖，把下面的代码放入 `src/main.rs`，执行 `cargo run`。连接成功后输出 `value = 42`。
+
+```rust
+use kingbase::{Client, NoTls};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let url = std::env::var("KINGBASE_URL")?;
+    let mut client = Client::connect(&url, NoTls)?;
+    let row = client.query_one("SELECT CAST($1 AS INT) AS value", &[&42_i32])?;
+    let value: i32 = row.try_get(0)?;
+    println!("value = {value}");
+    client.close()?;
+    Ok(())
+}
+```
+
+### 异步执行同一条查询
+
+异步应用使用以下依赖。
+
+```toml
+[dependencies]
+tokio-kingbase = { git = "https://github.com/king-db/rust-kingbase.git" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+`connect` 返回的 `Connection` 负责网络收发。把它交给 Tokio 任务后，`Client` 才能持续发送查询和接收结果。
+
+```rust
+use tokio_kingbase::NoTls;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let url = std::env::var("KINGBASE_URL")?;
+    let (client, connection) = tokio_kingbase::connect(&url, NoTls).await?;
+    let connection_task = tokio::spawn(connection);
+
+    let row = client
+        .query_one("SELECT CAST($1 AS INT) AS value", &[&42_i32])
+        .await?;
+    let value: i32 = row.try_get(0)?;
+    println!("value = {value}");
+
+    drop(client);
+    connection_task.await??;
+    Ok(())
+}
+```
+
+### 通过 TLS 连接
+
+以同步驱动和 `kingbase-openssl` 为例。在 `Cargo.toml` 中配置以下依赖，驱动与连接器使用同一份源码。
+
+```toml
+[dependencies]
+kingbase = { git = "https://github.com/king-db/rust-kingbase.git" }
+kingbase-openssl = { git = "https://github.com/king-db/rust-kingbase.git" }
+openssl = "0.10"
+```
+
+主机名需与服务端证书匹配，CA 文件使用 PEM 格式。将下面的 Rust 代码保存为 `src/main.rs`，设置变量后运行 `cargo run`。
+
+```sh
+export KINGBASE_URL='kingbase://user:pwd@db.example.com:54321/dbname?sslmode=require'
+export KINGBASE_CA_CERT='/path/to/kingbase-ca.pem'
+```
+
+```rust
+use kingbase::Client;
+use kingbase_openssl::MakeTlsConnector;
+use openssl::ssl::{SslConnector, SslMethod};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let url = std::env::var("KINGBASE_URL")?;
+    let ca = std::env::var("KINGBASE_CA_CERT")?;
+    let mut tls = SslConnector::builder(SslMethod::tls())?;
+    tls.set_ca_file(ca)?;
+
+    let mut client = Client::connect(&url, MakeTlsConnector::new(tls.build()))?;
+    let row = client.query_one("SELECT CAST($1 AS INT) AS value", &[&42_i32])?;
+    let value: i32 = row.try_get(0)?;
+    println!("value = {value}");
+    client.close()?;
+    Ok(())
+}
+```
+
+`kcert` 和 `kcert_scram` 是独立的数据库认证方式。使用时在驱动依赖中开启 `with-kingbase-cert`，用 `kingbase_client_cert` 和 `kingbase_client_key` 指定客户端证书和私钥。也可只用 `kingbase_client_key` 指向含证书和私钥的 PKCS#12 文件。受密码保护的凭据通过 `kingbase_client_key_password` 解锁。`kcert_scram` 还需要数据库用户的 `password`。TLS 仍由连接器配置。
+
+### 兼容模式与参数绑定
+
 - 参数化 SQL 支持 `$1`、`$2` 等占位符。KingbaseES 的 MySQL、Oracle 和 SQL Server 兼容模式还分别支持 `?`、`:name` 和 `@name`。绑定顺序及存储过程用法见 `Client::prepare` 的说明。 [异步客户端 API](tokio-kingbase/src/client.rs)
 - SQL Server 模式下，同一批次里先用作绑定参数的 `@name`，如果后面又用 `DECLARE` 声明同名局部变量，驱动会返回错误。局部变量名按不区分大小写匹配，绑定参数应使用不同名称。
 - MySQL 兼容模式的 `sys.timestamp` 以 UTC 时刻传输。启用相应的日期时间功能后，可用 `chrono::DateTime`、`time::OffsetDateTime` 或 `jiff::Timestamp` 读写。服务端转成文本时仍按会话时区显示。
@@ -64,62 +166,72 @@ kingbase = { git = "https://github.com/king-db/rust-kingbase.git" }
 
 ## 测试与验证
 
-### 默认测试
+### 一条命令跑全工作区的默认测试
 
-默认工作区测试只运行单元测试、模拟协议测试和编译失败用例。已有依赖缓存时，可追加 `--offline`。
+以下命令运行整个工作区在默认功能下的单元测试、模拟协议测试、编译失败用例和文档测试。它无需启动数据库，也无需设置连接变量。依赖已缓存时，可给 Cargo 加 `--offline` 以禁止下载依赖。全工作区会编译 TLS 组件，需要上文列出的 OpenSSL 开发库。
 
 ```sh
 cargo test --locked --workspace
-cargo test --locked -p tokio-kingbase --no-default-features
-cargo test --locked -p tokio-kingbase --all-features
 ```
+
+以下是按需执行的离线检查。日常跑完上一条命令即可。修改某个模块或 feature 时，可用对应命令补充检查。
+
+| 检查项 | 覆盖内容 | 命令 |
+| --- | --- | --- |
+| 关闭异步驱动默认功能 | 检查关闭默认 feature 后仍可工作的测试，包含无默认 Tokio 网络运行时的组合 | `cargo test --locked -p tokio-kingbase --no-default-features` |
+| 开启异步驱动全部功能 | 检查可选类型映射和客户端证书认证等功能的编译及离线用例，需要 OpenSSL 开发库 | `cargo test --locked -p tokio-kingbase --all-features` |
+| `startup_compat` | 模拟服务端启动消息，验证模式探测、类型查询及预编译语句清理 | `cargo test --locked -p tokio-kingbase --test startup_compat` |
+| `placeholder_compat` | 验证各兼容模式的 SQL 词法、占位符和改写规则 | `cargo test --locked -p tokio-kingbase --test placeholder_compat` |
+| `mac_auth`、`kcert_auth` | 协议层的 MAC 与证书认证报文回归测试 | `cargo test --locked -p kingbase-protocol --test mac_auth --test kcert_auth` |
+| `type_boundaries` | 检查日期时间、数值等类型的边界及编解码 | `cargo test --locked -p kingbase-types --all-features --test type_boundaries` |
 
 ### KingbaseES 联库测试
 
-配置指向专用测试库的连接字符串，可使用 `kingbase://` URL 或键值对。通过环境变量提供连接凭据。同步、异步通用 SQL 和派生宏用例使用 `KINGBASE_TEST_URL`，建议连接 KES PG 兼容模式。异步原始 TCP 用例要求指定一个 TCP 地址。需要扩展的测试先在该测试库安装对应的 `hstore`、`citext` 和 `ltree` 扩展，例如 `CREATE EXTENSION IF NOT EXISTS hstore`。`ltree` 用例要求 `ltree`、`lquery` 和 `ltxtquery` 具备二进制收发函数。实例缺少这些能力时，可在第三条命令末尾加 `--skip extension_`，其余用例仍照常运行。
+联库用例带有 `#[ignore]`，按下表的测试组配置变量后，通过 `-- --ignored` 运行。表里的必填项只针对该行。请使用专用测试库，部分用例会创建表、类型或存储过程。通用和模式专项用例使用 `NoTls`，测试库需允许明文连接。连接变量支持 URL 或上面的键值对写法。
+
+例如，跑通用 SQL 用例前可以配置 `KINGBASE_TEST_URL`，跑 Oracle 专项前可以配置 `KINGBASE_ORACLE_URL`。这里的账号、密码、主机及库名都是占位值。
 
 ```sh
-cargo test --locked -p kingbase --lib -- --ignored
-cargo test --locked -p kingbase-derive-test -- --ignored
-cargo test --locked -p tokio-kingbase --all-features --test test -- --ignored --skip unix_socket --skip authentication::
+export KINGBASE_TEST_URL='kingbase://user:pwd@pg-host:54321/test_db?sslmode=disable'
+export KINGBASE_ORACLE_URL='kingbase://user:pwd@oracle-host:54321/test_db?sslmode=disable'
 ```
 
-| 模式 | 对应连接变量 | 联库筛选前缀 |
-| --- | --- | --- |
-| PG | `KINGBASE_PG_URL` | `pg_live_` |
-| Oracle | `KINGBASE_ORACLE_URL` | `oracle_live_` |
-| MySQL | `KINGBASE_MYSQL_URL` | `mysql_live_` |
-| SQL Server | `KINGBASE_SQLSERVER_URL` | `sqlserver_live_` |
+#### 通用 SQL、兼容模式和扩展
 
-按对应模式选择筛选前缀。例如配置 `KINGBASE_ORACLE_URL` 后执行：
+| 测试组 | 覆盖内容 | 必填变量 | 前置条件或可选项 | 命令 |
+| --- | --- | --- | --- | --- |
+| 同步通用 SQL | 查询、事务、预编译和批量操作 | `KINGBASE_TEST_URL` | 建议使用 KES PG 模式 | `cargo test --locked -p kingbase --lib -- --ignored` |
+| 类型派生宏 | 枚举、域、复合类型和透明包装类型 | `KINGBASE_TEST_URL` | 建议使用 KES PG 模式，账号应能在测试库创建类型 | `cargo test --locked -p kingbase-derive-test -- --ignored` |
+| 异步通用 SQL | 参数、事务、类型和二进制 COPY | `KINGBASE_TEST_URL` | 使用 KES PG 模式，URL 指定一个 TCP 主机。扩展、认证和 Unix 套接字按相应测试组单独运行 | `cargo test --locked -p tokio-kingbase --all-features --test test -- --ignored --skip extension_ --skip unix_socket --skip authentication::` |
+| `pg_live_` | PG 模式的参数和查询兼容性 | `KINGBASE_PG_URL` | 使用 KES PG 模式或 PostgreSQL | `cargo test --locked -p tokio-kingbase --all-features --test placeholder_compat pg_live_ -- --ignored` |
+| `oracle_live_` | Oracle 占位符、`CALL`、包过程和数据类型 | `KINGBASE_ORACLE_URL` | 使用 Oracle 模式。全组需要支持 `enable_backquote`，账号应能创建 schema 和包，并可设置 `enable_unpaired_comment` | `cargo test --locked -p tokio-kingbase --all-features --test placeholder_compat oracle_live_ -- --ignored` |
+| `mysql_live_` | MySQL 占位符、SQL 模式和数据类型 | `KINGBASE_MYSQL_URL` | 使用 MySQL 模式。全组要求账号可设置 `enable_unpaired_comment` | `cargo test --locked -p tokio-kingbase --all-features --test placeholder_compat mysql_live_ -- --ignored` |
+| `sqlserver_live_` | SQL Server 占位符、命名 `EXEC`、控制流和数据类型 | `KINGBASE_SQLSERVER_URL` | 使用 SQL Server 模式，账号应能创建测试过程或临时对象 | `cargo test --locked -p tokio-kingbase --all-features --test placeholder_compat sqlserver_live_ -- --ignored` |
+| `extension_` | `hstore`、`citext`、`ltree` 类型及其相关用例 | `KINGBASE_TEST_URL` | 按需在测试库安装扩展，例如 `CREATE EXTENSION IF NOT EXISTS hstore`。`ltree` 用例需要 `ltree`、`lquery`、`ltxtquery` 提供二进制收发。可将 `extension_` 改为 `extension_hstore` 等筛选已安装的扩展 | `cargo test --locked -p tokio-kingbase --all-features --test test extension_ -- --ignored` |
+| `unix_socket` | Unix 套接字连接与查询 | `KINGBASE_TEST_SOCKET_URL` | 仅 Unix 平台。用 `host=/实际套接字目录 port=54321 user=user dbname=test_db` 形式配置，按实例补充认证参数 | `cargo test --locked -p tokio-kingbase --test test unix_socket -- --ignored` |
+
+#### TLS 与密码认证
+
+两种 TLS 实现共用测试配置。`KINGBASE_TEST_CA_CERT` 设为签发测试服务端证书的 CA 的 PEM 文件路径。TLS 测试 URL 使用一个与证书匹配的 TCP 主机名，例如 `kingbase://user:pwd@db.example.com:54321/test_db?sslmode=require`。成功连接的用例通过 `pg_catalog.pg_stat_ssl` 验证连接已加密。
+
+| 测试组 | 覆盖内容 | 必填变量 | 前置条件 | 命令 |
+| --- | --- | --- | --- | --- |
+| 常规 TLS | `require`、`prefer` 及同步、异步客户端连接 | `KINGBASE_TEST_TLS_URL`、`KINGBASE_TEST_CA_CERT` | 支持常规 TLS 协商 | `cargo test --locked -p kingbase-native-tls -p kingbase-openssl -- --ignored --exact test::raw_tls_require test::raw_tls_prefer test::sync_tls test::async_tls` |
+| TLS 直连 | 直接 TLS 握手 | `KINGBASE_TEST_TLS_DIRECT_URL`、`KINGBASE_TEST_CA_CERT` | 需要支持直连和 `postgresql` ALPN | `cargo test --locked -p kingbase-native-tls -p kingbase-openssl -- --ignored --exact test::raw_tls_direct` |
+| TLS + SCRAM | TLS 连接上的 SCRAM 登录 | `KINGBASE_TEST_TLS_SCRAM_URL`、`KINGBASE_TEST_CA_CERT` | 测试账号使用 SCRAM | `cargo test --locked -p kingbase-native-tls -p kingbase-openssl -- --ignored --exact test::raw_tls_scram` |
+| TLS + 通道绑定 | 要求通道绑定时的登录 | `KINGBASE_TEST_TLS_SCRAM_URL`、`KINGBASE_TEST_CA_CERT` | 实例须支持 `SCRAM-SHA-256-PLUS` | `cargo test --locked -p kingbase-native-tls -p kingbase-openssl -- --ignored --exact test::raw_tls_requires_channel_binding` |
+| TLS 拒绝缺少通道绑定 | 要求通道绑定时，缺少该能力的认证方式应返回错误 | `KINGBASE_TEST_TLS_PASSWORD_URL`、`KINGBASE_TEST_CA_CERT` | 测试账号可通过 TLS 登录，但认证方式不提供通道绑定 | `cargo test --locked -p kingbase-native-tls -p kingbase-openssl -- --ignored --exact test::raw_tls_rejects_missing_channel_binding` |
+| 普通密码 | 核对正确、缺失和错误密码的结果 | `KINGBASE_TEST_PASSWORD_URL` | TCP 连接，服务端为该账号配置普通密码认证，URL 必须带密码 | `cargo test --locked -p tokio-kingbase --test test authentication::password_login -- --ignored` |
+| MD5 | 核对正确、缺失和错误密码的结果 | `KINGBASE_TEST_MD5_URL` | TCP 连接，服务端为该账号配置 MD5 认证，URL 必须带密码 | `cargo test --locked -p tokio-kingbase --test test authentication::md5_login -- --ignored` |
+| SCRAM | 核对正确、缺失和错误密码的结果 | `KINGBASE_TEST_SCRAM_URL` | TCP 连接，服务端为该账号配置 SCRAM 认证，URL 必须带密码 | `cargo test --locked -p tokio-kingbase --test test authentication::scram_login -- --ignored` |
+
+所有适用于当前平台的联库测试，可以在所需变量、扩展和服务端能力都准备齐全后用一条命令执行。只有部分环境时，直接选对应的表格行运行。
 
 ```sh
-cargo test --locked -p tokio-kingbase --all-features --test placeholder_compat oracle_live_ -- --ignored
+cargo test --locked --workspace --all-features -- --ignored
 ```
 
-TLS 用例使用 `KINGBASE_TEST_CA_CERT` 指定 CA 的 PEM 文件。各连接变量须提供一个与证书匹配的 TCP 主机名。用例通过 `pg_catalog.pg_stat_ssl` 核对当前连接确实用了 TLS。
-
-| 连接变量 | 测试环境 |
-| --- | --- |
-| `KINGBASE_TEST_TLS_URL` | 支持常规 TLS 协商，覆盖 `require`、`prefer` 及同步和异步连接 |
-| `KINGBASE_TEST_TLS_DIRECT_URL` | 支持 TLS 直连和 `postgresql` ALPN |
-| `KINGBASE_TEST_TLS_SCRAM_URL` | 测试账号使用 SCRAM 密码认证，服务端同时支持普通 SCRAM 和 `SCRAM-SHA-256-PLUS` |
-| `KINGBASE_TEST_TLS_PASSWORD_URL` | 测试账号可以通过 TLS 登录，认证方式不提供通道绑定，例如密码认证 |
-
-两种 TLS 实现使用同一套配置。实例缺少某种能力时，可用测试名筛选已配置的场景，例如 `raw_tls_require` 或 `raw_tls_prefer`。Unix 套接字用例使用 `KINGBASE_TEST_SOCKET_URL`（`host` 指向实例的套接字目录）。
-
-```sh
-cargo test --locked -p kingbase-native-tls -p kingbase-openssl -- --ignored
-cargo test --locked -p tokio-kingbase --test test unix_socket -- --ignored
-```
-
-普通密码、MD5 和 SCRAM 登录的独立用例分别使用 `KINGBASE_TEST_PASSWORD_URL`、`KINGBASE_TEST_MD5_URL` 和 `KINGBASE_TEST_SCRAM_URL`。这些用例在专用测试实例上通过 TCP 验证正确、缺失和错误密码。测试账号的认证方式由实例的访问规则配置。
-
-```sh
-cargo test --locked -p tokio-kingbase --test test authentication:: -- --ignored
-```
-
-两个 Criterion 基准只有配置 `KINGBASE_TEST_URL` 时才会连接。使用 `cargo bench --locked -p kingbase -p tokio-kingbase --bench bench` 运行。
+性能基准单独运行。两个 Criterion 基准使用 `KINGBASE_TEST_URL`，配置后用 `cargo bench --locked -p kingbase -p tokio-kingbase --bench bench` 执行。
 
 ### 发布包检查
 
